@@ -1,5 +1,22 @@
 {
   "policy_version": "aero-rohs-2026.1",
+  "substitute_adjudication": {
+    "policy_version": "substitute-evidence-2026.1",
+    "weights": {"thermal": 0.65, "gap": 0.2, "compliance": 0.15},
+    "thermal_weights": {"liquidus": 0.45, "solidus": 0.25, "window_overlap": 0.3},
+    "thermal_tau_liquidus_c": 75.0,
+    "thermal_tau_solidus_c": 45.0,
+    "max_liquidus_delta_c": 120.0,
+    "min_thermal_score": 0.55,
+    "min_evidence_score": 0.7,
+    "require_gap_compatible": true,
+    "require_gate_allow": true,
+    "hard_block_reason_codes": [
+      "ROHS_CADMIUM_EXCEEDED",
+      "AVIATION_CADMIUM_ZERO_TOLERANCE",
+      "VACUUM_ZINC_VOLATILIZATION_RISK"
+    ]
+  },
   "rules": [
     {
       "rule_id": "HARD_BLOCK_ROHS_CADMIUM",

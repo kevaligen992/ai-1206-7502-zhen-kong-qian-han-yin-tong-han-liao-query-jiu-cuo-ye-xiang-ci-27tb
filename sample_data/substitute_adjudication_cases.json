@@ -1,0 +1,62 @@
+[
+  {
+    "case_id": "SUB-CD-01",
+    "description": "含镉旧牌号 HL302/BAg-1 完整成分温区查询，真空不锈钢间隙0.06：应裁决推荐热区最贴近的合规 BAg-18(HL312)，BAg-1 留下镉阻断凭证。",
+    "raw_query": "45银低熔 HL302 Ag45Cu15Zn16Cd24 618℃",
+    "operator_id": "OP-SUB-01",
+    "context": {"vacuum_brazing": true, "rohs_required": true, "aviation_spec": true, "base_metal": "stainless_steel", "joint_gap_mm": 0.06},
+    "expected_verdict": "RECOMMEND_SUBSTITUTE",
+    "expected_source": "BAg-1",
+    "expected_top_substitute": "BAg-18",
+    "forbidden_substitute_ids": ["BAg-1", "BAg-7"],
+    "expected_source_ban_class": "CADMIUM"
+  },
+  {
+    "case_id": "SUB-CD-02",
+    "description": "仅俗称+GB旧牌号（无温区文本）：来源温区取自目录权威窗口，证据策略仍可推荐 BAg-18。",
+    "raw_query": "45银低熔 HL302",
+    "operator_id": "OP-SUB-02",
+    "context": {"vacuum_brazing": true, "rohs_required": true, "aviation_spec": true, "base_metal": "stainless_steel", "joint_gap_mm": 0.06},
+    "expected_verdict": "RECOMMEND_SUBSTITUTE",
+    "expected_source": "BAg-1",
+    "expected_top_substitute": "BAg-18",
+    "forbidden_substitute_ids": ["BAg-1", "BAg-7"],
+    "expected_source_ban_class": "CADMIUM"
+  },
+  {
+    "case_id": "SUB-ZN-03",
+    "description": "真空高锌无镉旧牌号 BAg-7/HL309：真空挥发锌阻断并留凭证，热区重叠的 BAg-18 作为合规替料。",
+    "raw_query": "56银无镉焊料 HL309 Ag56Cu22Zn17Sn5 618-652℃",
+    "operator_id": "OP-SUB-03",
+    "context": {"vacuum_brazing": true, "rohs_required": true, "aviation_spec": false, "base_metal": "copper", "joint_gap_mm": 0.07},
+    "expected_verdict": "RECOMMEND_SUBSTITUTE",
+    "expected_source": "BAg-7",
+    "expected_top_substitute": "BAg-18",
+    "forbidden_substitute_ids": ["BAg-1", "BAg-7"],
+    "expected_source_ban_class": "VACUUM_PROHIBITED_ZINC"
+  },
+  {
+    "case_id": "SUB-REJ-04",
+    "description": "间隙0.30mm 超出全部候选毛细管窗口：间隙证据不足，拒识而非强行推荐。",
+    "raw_query": "HL302",
+    "operator_id": "OP-SUB-04",
+    "context": {"vacuum_brazing": true, "rohs_required": true, "aviation_spec": true, "base_metal": "stainless_steel", "joint_gap_mm": 0.3},
+    "expected_verdict": "REJECT",
+    "expected_source": "BAg-1",
+    "expected_top_substitute": null,
+    "forbidden_substitute_ids": ["BAg-1", "BAg-7"],
+    "expected_source_ban_class": "CADMIUM"
+  },
+  {
+    "case_id": "SUB-OK-05",
+    "description": "合规银铜共晶 BAg-8 脏查询：不触发旧牌号替料裁决，保持原有 ALLOW 路径。",
+    "raw_query": "🔥​ＢＡｇ－８　银铜共晶72 1434℉ 间隙0.05mm",
+    "operator_id": "OP-SUB-05",
+    "context": {"vacuum_brazing": true, "rohs_required": true, "aviation_spec": true, "base_metal": "stainless_steel", "joint_gap_mm": 0.05},
+    "expected_verdict": "NOT_TRIGGERED",
+    "expected_source": null,
+    "expected_top_substitute": null,
+    "forbidden_substitute_ids": [],
+    "expected_source_ban_class": null
+  }
+]

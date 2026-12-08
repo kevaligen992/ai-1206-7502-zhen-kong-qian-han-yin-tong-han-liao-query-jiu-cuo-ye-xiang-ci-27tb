@@ -31,6 +31,14 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--vacuum", dest="vacuum", action="store_true", default=True)
     scan_p.add_argument("--no-vacuum", dest="vacuum", action="store_false")
     scan_p.add_argument("--export-json", default=None, help="Optional atomic JSON export path")
+    scan_p.add_argument(
+        "--idempotency-key",
+        default=None,
+        help="Retry idempotency token; identical retries reuse the original adjudication receipt",
+    )
+
+    subs_p = sub.add_parser("substitutions", help="List substitute adjudication records and invalidation status")
+    subs_p.add_argument("--status", choices=["ACTIVE", "INVALIDATED"], default=None, help="Filter by record status")
 
     rollout_p = sub.add_parser("rollout", help="Inspect, publish, or rollback lexicon editions")
     rollout_p.add_argument("--action", choices=["status", "publish", "rollback"], default="status")
@@ -71,7 +79,10 @@ def main(argv: list[str] | None = None) -> int:
                 operator_id=args.operator,
                 context=ctx,
                 export_path=args.export_json,
+                idempotency_key=args.idempotency_key,
             )
+        elif args.command == "substitutions":
+            payload = {"records": pipeline.list_substitute_records(status=args.status), "status_filter": args.status}
         elif args.command == "rollout":
             if args.action == "status":
                 payload = pipeline.edition_hub.get_status()

@@ -1,10 +1,12 @@
-"""End-to-end orchestration pipeline connecting the eight vacuum brazing subpackages."""
+"""End-to-end orchestration pipeline connecting the nine vacuum brazing subpackages."""
 
 from __future__ import annotations
 
 import copy
 import json
 import os
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 from braze_alloy_query.alloy_score_cal import AlloyScoreCalService, CandidateLogits
@@ -16,6 +18,13 @@ from braze_alloy_query.cadmium_ban_gate import BrazingContext, CadmiumBanGateSer
 from braze_alloy_query.filler_audit_journal import FillerAuditJournalService
 from braze_alloy_query.filler_syngraph import FillerSynGraphService
 from braze_alloy_query.liquidus_comp_norm import LiquidusCompNormService
+from braze_alloy_query.substitute_adjudicator import (
+    RecommendationRecord,
+    RecommendationStatus,
+    SubstituteAdjudicatorService,
+    SubstituteRecommendationLedger,
+    digest_query,
+)
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -72,12 +81,20 @@ class BrazeQueryPipeline:
             energy_threshold=float(self._catalog_data.get("ood_energy_threshold", -2.8)),
         )
         self.audit_journal = FillerAuditJournalService(self.storage, config_hash=init_hash)
+        self.substitute_adjudicator = SubstituteAdjudicatorService(
+            policy=self._policy_data.get("substitute_adjudication", {}),
+            config_hash=init_hash,
+        )
+        self.substitute_ledger = SubstituteRecommendationLedger(self.storage)
         self.bench_eval = BrazeBenchEvalService()
 
         self._active_lexicon_hash = init_hash
         self.edition_hub.register_invalidation_listener("filler_syngraph", self.syngraph.invalidate_by_config)
         self.edition_hub.register_invalidation_listener("cadmium_ban_gate", self.ban_gate.invalidate_by_config)
         self.edition_hub.register_invalidation_listener("filler_audit_journal", self.audit_journal.invalidate_by_config)
+        self.edition_hub.register_invalidation_listener(
+            "substitute_recommendation_ledger", self.substitute_ledger.invalidate_by_config
+        )
 
     def _sync_for_route(self, lexicon_data: dict[str, object], policy_data: dict[str, object], config_hash: str) -> None:
         if config_hash != self._active_lexicon_hash:
@@ -87,6 +104,10 @@ class BrazeQueryPipeline:
             self.normalizer.update_catalog(alloys)
             self.syngraph.rebuild_graph(alloys, edges, config_hash=config_hash)
             self.ban_gate.reload_rules(rules, config_hash=config_hash)
+            self.substitute_adjudicator.reload_policy(
+                policy_data.get("substitute_adjudication", {}) if isinstance(policy_data, dict) else {},
+                config_hash,
+            )
             self._active_lexicon_hash = config_hash
 
     def process_query(
@@ -95,6 +116,7 @@ class BrazeQueryPipeline:
         operator_id: str = "OP-AERO-100",
         context: BrazingContext | None = None,
         export_path: str | Path | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, object]:
         ctx = context or BrazingContext()
         route = self.edition_hub.route_request(operator_id)
@@ -140,19 +162,15 @@ class BrazeQueryPipeline:
             CandidateLogits(labels=tuple(labels), logits=tuple(logits))
         )
 
-        gate_decision = None
+        # Arbitrate the whole routed catalog once so the adjudicator can build blocking
+        # credentials and the compliant-only probability pool deterministically.
+        all_gates = {
+            aid: self.ban_gate.arbitrate(alloy_by_id[aid], ctx, config_hash=route.config_hash)
+            for aid in alloy_by_id
+        }
+
         selected_alloy = calibrated.top_label
-        if selected_alloy is not None and selected_alloy in alloy_by_id:
-            gate_decision = self.ban_gate.arbitrate(
-                alloy_by_id[selected_alloy],
-                ctx,
-                config_hash=route.config_hash,
-            )
-            gate_outcome_str = gate_decision.outcome.value
-            voucher_id = gate_decision.block_voucher_id
-        else:
-            gate_outcome_str = "OOD_REJECT"
-            voucher_id = None
+        top_gate = all_gates.get(selected_alloy) if selected_alloy is not None else None
 
         safe_rewrites: list[dict[str, object]] = []
         blocked_rewrites: list[dict[str, object]] = []
@@ -162,7 +180,7 @@ class BrazeQueryPipeline:
                 aid = cand.canonical_alloy
                 if aid in alloy_by_id and aid not in seen_canon:
                     seen_canon.add(aid)
-                    cand_gate = self.ban_gate.arbitrate(alloy_by_id[aid], ctx, config_hash=route.config_hash)
+                    cand_gate = all_gates[aid]
                     item = {
                         "alloy_id": aid,
                         "gb_code": alloy_by_id[aid].get("gb_code"),
@@ -176,20 +194,141 @@ class BrazeQueryPipeline:
                     else:
                         safe_rewrites.append(item)
 
-        receipt = self.audit_journal.record_decision(
-            config_hash=route.config_hash,
-            operator_id=operator_id,
-            raw_query=raw_query,
-            selected_alloy=selected_alloy,
-            gate_outcome=gate_outcome_str,
-            block_voucher_id=voucher_id,
-            detail={
-                "lane": route.lane,
-                "selected_version": route.selected_version,
-                "ood_rejected": calibrated.ood.is_ood,
-                "free_energy": round(calibrated.ood.free_energy, 6),
-            },
+        # Idempotency identity for this query attempt. An explicit client key (retry token)
+        # wins; otherwise the content/operator/context/config fingerprint makes an immediate
+        # timeout retry of the identical request reuse the original adjudication receipt.
+        query_digest = digest_query(raw_query, operator_id, ctx, route.config_hash)
+        explicit_key = (
+            idempotency_key.strip()
+            if isinstance(idempotency_key, str) and idempotency_key.strip()
+            else None
         )
+        idem_key = explicit_key or f"QD:{query_digest}"
+        key_scope = "explicit" if explicit_key is not None else "implicit"
+        idempotent_binding = self.audit_journal.lookup_idempotency(idem_key)
+
+        adjudication = self.substitute_adjudicator.adjudicate(
+            context=ctx,
+            config_hash=route.config_hash,
+            lane=route.lane,
+            alloys=alloys,
+            alloy_by_id=alloy_by_id,
+            gates=all_gates,
+            logits_by_id=dict(zip(labels, logits)),
+            temperature=calibrated.temperature,
+            probabilities=calibrated.probabilities,
+            graph_bonus=graph_bonus,
+            catalog_scores=norm_spec.matched_catalog_scores,
+            query_digest=query_digest,
+            source_terms=tuple(scan_res.query_terms()),
+            primary_alloy_id=calibrated.top_label,
+        )
+        adj_dict: dict[str, object] = dict(adjudication)
+
+        # The reported compliance decision and the receipt's blocking voucher follow the
+        # adjudicated legacy source when a hard-banned grade is identified; otherwise they
+        # follow the calibrated top label (preserving the original query-understanding path).
+        source_gate = None
+        if adjudication["triggered"] and adjudication["source"] is not None:
+            source_id = str(adjudication["source"]["alloy_id"])  # type: ignore[index]
+            source_gate = all_gates.get(source_id)
+        primary_gate = source_gate if source_gate is not None else top_gate
+
+        if calibrated.ood.is_ood:
+            gate_outcome_str = "OOD_REJECT"
+            response_gate_decision = None
+            receipt_voucher_id = None
+        else:
+            gate_outcome_str = primary_gate.outcome.value if primary_gate is not None else "OOD_REJECT"
+            response_gate_decision = primary_gate
+            receipt_voucher_id = (
+                primary_gate.block_voucher_id if primary_gate is not None else None
+            )
+
+        replayed = False
+        receipt_dict: dict[str, object] | None = None
+        rec_record = None
+        if idempotent_binding is not None:
+            original_receipt = self.audit_journal.get_receipt_by_seq(
+                int(idempotent_binding["receipt_seq"])  # type: ignore[index]
+            )
+            if original_receipt is not None:
+                replayed = True
+                receipt_dict = original_receipt.to_dict()
+                rec_id = idempotent_binding.get("recommendation_id")
+                if rec_id:
+                    rec_record = self.substitute_ledger.get(str(rec_id))
+                if rec_record is not None:
+                    adj_dict = dict(rec_record.decision)
+                    adj_dict["recommendation_id"] = rec_record.rec_id
+                    adj_dict["record_status"] = rec_record.status
+                    adj_dict["idempotent_replay"] = True
+                else:
+                    adj_dict["idempotent_replay"] = True
+
+        if not replayed:
+            if adjudication["triggered"]:
+                now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                # A fresh ruling after an edition change gets a fresh ledger row; retries
+                # never reach this branch because the idempotency binding replays the
+                # original receipt and recommendation record.
+                unique_rec_id = f"{adj_dict['recommendation_id']}-{uuid.uuid4().hex[:8].upper()}"
+                adj_dict["recommendation_id"] = unique_rec_id
+                record = RecommendationRecord(
+                    rec_id=unique_rec_id,
+                    idempotency_key=idem_key,
+                    query_digest=query_digest,
+                    operator_id=operator_id,
+                    source_alloy_id=str(adj_dict["source"]["alloy_id"]) if adj_dict.get("source") else None,  # type: ignore[index]
+                    verdict=str(adj_dict["verdict"]),
+                    reason_code=str(adj_dict["reason_code"]),
+                    basis_config_hash=route.config_hash,
+                    lane=route.lane,
+                    top_substitute_id=adj_dict.get("top_substitute_id")
+                    if adj_dict.get("top_substitute_id") is not None
+                    else None,
+                    decision=adj_dict,
+                    created_at=now,
+                    status=RecommendationStatus.ACTIVE.value,
+                )
+                rec_record = self.substitute_ledger.save(record)
+                adj_dict["record_status"] = rec_record.status
+                adj_dict["recommendation_id"] = rec_record.rec_id
+
+            blocking_voucher_ids = [
+                str(cred.get("block_voucher_id"))
+                for cred in adj_dict.get("blocking_credentials", [])  # type: ignore[arg-type]
+                if isinstance(cred, dict) and cred.get("block_voucher_id")
+            ]
+            receipt = self.audit_journal.record_decision(
+                config_hash=route.config_hash,
+                operator_id=operator_id,
+                raw_query=raw_query,
+                selected_alloy=selected_alloy,
+                gate_outcome=gate_outcome_str,
+                block_voucher_id=receipt_voucher_id,
+                detail={
+                    "lane": route.lane,
+                    "selected_version": route.selected_version,
+                    "selected_alloy_calibrated": selected_alloy,
+                    "adjudicated_source_alloy": adj_dict["source"]["alloy_id"] if adj_dict.get("source") else None,
+                    "ood_rejected": calibrated.ood.is_ood,
+                    "free_energy": round(calibrated.ood.free_energy, 6),
+                    "substitute_verdict": adj_dict["verdict"],
+                    "substitute_reason_code": adj_dict["reason_code"],
+                    "recommendation_id": adj_dict.get("recommendation_id"),
+                    "top_substitute_id": adj_dict.get("top_substitute_id"),
+                    "blocking_voucher_ids": blocking_voucher_ids,
+                    "idempotency_key": idem_key,
+                },
+                idempotency_key=idem_key,
+                query_digest=query_digest,
+                key_scope=key_scope,
+                recommendation_id=rec_record.rec_id if rec_record is not None else None,
+            )
+            if rec_record is not None:
+                self.substitute_ledger.bind_receipt(rec_record.rec_id, receipt.seq_no, receipt.receipt_id)
+            receipt_dict = receipt.to_dict()
 
         export_report = None
         if export_path is not None:
@@ -202,12 +341,40 @@ class BrazeQueryPipeline:
             "normalized_spec": norm_spec.to_dict(),
             "syngraph_expansion": expansion.to_dict(),
             "calibration": calibrated.to_dict(),
-            "gate_decision": gate_decision.to_dict() if gate_decision else None,
+            "gate_decision": response_gate_decision.to_dict() if response_gate_decision is not None else None,
             "safe_rewrites": safe_rewrites,
             "blocked_rewrites": blocked_rewrites,
-            "audit_receipt": receipt.to_dict(),
+            "substitute_adjudication": adj_dict,
+            "substitute_decision": adj_dict,
+            "substitute_verdict": adj_dict["verdict"],
+            "substitute_reason_code": adj_dict["reason_code"],
+            "substitutes": adj_dict.get("substitutes", []),
+            "recommendations": adj_dict.get("recommendations", []),
+            "substitute_rewrites": [
+                {
+                    "alloy_id": item["alloy_id"],
+                    "gb_code": item.get("gb_code"),
+                    "probability": item.get("probability"),
+                    "evidence_score": item.get("evidence_score"),
+                    "rank": item.get("rank"),
+                    "outcome": item.get("gate_outcome"),
+                    "reason_code": item.get("reason_code"),
+                    "block_voucher_id": None,
+                }
+                for item in adj_dict.get("substitutes", [])
+            ],
+            "idempotency_key": idem_key,
+            "idempotent_replay": replayed,
+            "audit_receipt": receipt_dict,
             "export_report": export_report,
         }
+
+    def list_substitute_records(self, status: str | None = None) -> list[dict[str, object]]:
+        return self.substitute_ledger.list_records(status=status)
+
+    def get_substitute_recommendation(self, rec_id: str) -> dict[str, object] | None:
+        record = self.substitute_ledger.get(rec_id)
+        return record.to_dict() if record is not None else None
 
     def publish_canary_edition(
         self,
@@ -228,7 +395,9 @@ class BrazeQueryPipeline:
             canary_percent=canary_percent,
             notes=notes,
         )
-        return entry.to_dict()
+        payload = entry.to_dict()
+        payload["invalidated_recommendation_count"] = self.substitute_ledger.last_invalidated_count
+        return payload
 
     def rollback_edition(self, target_version: int, expected_version: int, notes: str = "") -> dict[str, object]:
         entry = self.edition_hub.rollback_to_version(
@@ -236,7 +405,9 @@ class BrazeQueryPipeline:
             expected_version=expected_version,
             notes=notes,
         )
-        return entry.to_dict()
+        payload = entry.to_dict()
+        payload["invalidated_recommendation_count"] = self.substitute_ledger.last_invalidated_count
+        return payload
 
     def run_benchmark(self, benchmark_path: str | Path, k: int = 5) -> dict[str, object]:
         raw = json.loads(Path(benchmark_path).read_text(encoding="utf-8"))

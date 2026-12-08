@@ -39,6 +39,39 @@ CREATE TABLE IF NOT EXISTS decision_journal (
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS decision_idempotency (
+    idempotency_key TEXT PRIMARY KEY,
+    key_scope TEXT NOT NULL DEFAULT 'explicit',
+    query_digest TEXT NOT NULL DEFAULT '',
+    receipt_seq INTEGER NOT NULL,
+    receipt_id TEXT NOT NULL,
+    recommendation_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS substitute_recommendations (
+    rec_id TEXT PRIMARY KEY,
+    idempotency_key TEXT,
+    query_digest TEXT NOT NULL,
+    operator_id TEXT NOT NULL,
+    source_alloy_id TEXT,
+    verdict TEXT NOT NULL,
+    reason_code TEXT NOT NULL,
+    basis_config_hash TEXT NOT NULL,
+    lane TEXT,
+    top_substitute_id TEXT,
+    decision_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    invalidated_at TEXT,
+    invalidation_reason TEXT,
+    receipt_seq INTEGER,
+    receipt_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_substitute_rec_status ON substitute_recommendations(status);
+CREATE INDEX IF NOT EXISTS idx_substitute_rec_basis ON substitute_recommendations(basis_config_hash);
 """
 
 

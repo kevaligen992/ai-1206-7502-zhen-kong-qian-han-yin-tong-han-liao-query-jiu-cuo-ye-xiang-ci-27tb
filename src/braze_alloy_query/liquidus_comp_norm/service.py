@@ -21,7 +21,11 @@ ELEMENT_CANON = {el.lower(): el for el in SUPPORTED_ELEMENTS}
 FORMULA_ELEM_NUM_RE = re.compile(r"(?<![A-Za-z])(Ag|Cu|Zn|P|Sn|Cd|Li|Ti|Ni)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)\s*%?", re.I)
 NUM_ELEM_RE = re.compile(r"(?<![A-Za-z0-9.])([0-9]+(?:\.[0-9]+)?)\s*%?\s*(Ag|Cu|Zn|P|Sn|Cd|Li|Ti|Ni)(?![A-Za-z])", re.I)
 BALANCE_RE = re.compile(r"\b(Ag|Cu|Zn|P|Sn|Cd|Li|Ti|Ni)\s*(?:bal|余量|余)\b", re.I)
-ZH_SILVER_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*%?\s*银|银铜磷\s*([0-9]+(?:\.[0-9]+)?)|银铜(?:共晶)?\s*([0-9]+(?:\.[0-9]+)?)")
+ZH_SILVER_RE = re.compile(
+    r"(?<![0-9A-Za-z.\-])([0-9]+(?:\.[0-9]+)?)\s*%?\s*银"
+    r"|银铜磷\s*([0-9]+(?:\.[0-9]+)?)"
+    r"|银铜(?:共晶)?\s*([0-9]+(?:\.[0-9]+)?)"
+)
 
 TEMP_RANGE_RE = re.compile(
     r"([0-9]+(?:\.[0-9]+)?)\s*(?:[-~–]|to|至)\s*([0-9]+(?:\.[0-9]+)?)\s*(?:°\s*([CFK])|([CFK]))\b",

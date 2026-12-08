@@ -8,6 +8,7 @@ import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from braze_alloy_query.braze_edition_hub import EditionCommitError
 from braze_alloy_query.cadmium_ban_gate import BrazingContext
@@ -21,6 +22,7 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/rollout/publish", "summary": "Publish canary/full edition with optimistic lock"},
     {"method": "POST", "path": "/api/rollout/rollback", "summary": "Rollback edition and invalidate downstream caches"},
     {"method": "GET", "path": "/api/journal/verify", "summary": "Verify SHA-256 hash-chained decision receipts"},
+    {"method": "GET", "path": "/api/substitutions", "summary": "List substitute adjudication rulings and invalidation status"},
     {"method": "POST", "path": "/api/benchmark/eval", "summary": "Evaluate ranking metrics with empty-set safety"},
 )
 
@@ -68,7 +70,9 @@ class BrazeRequestHandler(BaseHTTPRequestHandler):
         return parsed
 
     def do_GET(self) -> None:  # noqa: N802
-        path = self.path.split("?", 1)[0]
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path
+        query_params = parse_qs(parsed_url.query)
         app: BrazeHTTPServer = self.server  # type: ignore[assignment]
         with app.pipeline_lock:
             if path == "/healthz":
@@ -94,6 +98,24 @@ class BrazeRequestHandler(BaseHTTPRequestHandler):
                 verification = app.pipeline.audit_journal.verify_chain().to_dict()
                 self._send_json(HTTPStatus.OK, verification)
                 return
+            if path == "/api/substitutions":
+                status_filter = query_params.get("status", [None])[0]
+                if status_filter is not None and status_filter not in {"ACTIVE", "INVALIDATED"}:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "Query parameter 'status' must be ACTIVE or INVALIDATED", "code": "BAD_REQUEST"},
+                    )
+                    return
+                records = app.pipeline.list_substitute_records(status=status_filter)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "records": records,
+                        "count": len(records),
+                        "status_filter": status_filter,
+                    },
+                )
+                return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}", "code": "NOT_FOUND"})
 
@@ -109,7 +131,9 @@ class BrazeRequestHandler(BaseHTTPRequestHandler):
         with app.pipeline_lock:
             try:
                 if path == "/api/query/resolve":
-                    result = self._handle_query_resolve(app.pipeline, payload)
+                    result = self._handle_query_resolve(
+                        app.pipeline, payload, self.headers.get("Idempotency-Key")
+                    )
                     self._send_json(HTTPStatus.OK, result)
                     return
                 if path == "/api/rollout/publish":
@@ -135,13 +159,26 @@ class BrazeRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}", "code": "NOT_FOUND"})
 
     @staticmethod
-    def _handle_query_resolve(pipeline: BrazeQueryPipeline, payload: dict[str, Any]) -> dict[str, object]:
+    def _handle_query_resolve(
+        pipeline: BrazeQueryPipeline,
+        payload: dict[str, Any],
+        header_idempotency_key: str | None = None,
+    ) -> dict[str, object]:
         raw_query = payload.get("query")
         if not isinstance(raw_query, str) or not raw_query.strip():
             raise BadRequestError("Field 'query' must be a non-empty string")
         operator_id = payload.get("operator_id", "OP-AERO-100")
         if not isinstance(operator_id, str) or not operator_id.strip():
             raise BadRequestError("Field 'operator_id' must be a non-empty string")
+
+        raw_idem = payload.get("idempotency_key", payload.get("request_id"))
+        if raw_idem is None and header_idempotency_key:
+            raw_idem = header_idempotency_key
+        idempotency_key: str | None = None
+        if raw_idem is not None:
+            if not isinstance(raw_idem, str) or not raw_idem.strip():
+                raise BadRequestError("Field 'idempotency_key' must be a non-empty string")
+            idempotency_key = raw_idem.strip()[:128]
 
         raw_ctx = payload.get("context") or {}
         if not isinstance(raw_ctx, dict):
@@ -158,7 +195,12 @@ class BrazeRequestHandler(BaseHTTPRequestHandler):
             base_metal=str(raw_ctx.get("base_metal", "stainless_steel")),
             joint_gap_mm=float(gap_val) if gap_val is not None else None,
         )
-        return pipeline.process_query(raw_query, operator_id=operator_id, context=ctx)
+        return pipeline.process_query(
+            raw_query,
+            operator_id=operator_id,
+            context=ctx,
+            idempotency_key=idempotency_key,
+        )
 
     @staticmethod
     def _handle_rollout_publish(pipeline: BrazeQueryPipeline, payload: dict[str, Any]) -> dict[str, object]:
